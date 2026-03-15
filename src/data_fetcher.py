@@ -1,0 +1,374 @@
+"""
+Stock Data Fetcher for 100-Bagger Screener
+
+Provides comprehensive stock data retrieval from Yahoo Finance with:
+- 24-hour caching to minimize API calls
+- Rate limiting (1 second between requests)
+- Batch processing with progress tracking
+- Peter Lynch's 100-bagger criteria focus
+
+Classes:
+    StockDataFetcher: Main class for fetching stock data with caching
+
+Example:
+    >>> fetcher = StockDataFetcher()
+    >>> stock = fetcher.fetch_stock_data("AAPL")
+    >>> print(f"{stock['symbol']}: ${stock['price']}")
+"""
+
+import json
+import os
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional
+
+import pandas as pd
+import yfinance as yf
+
+# Cache configuration
+CACHE_BASE_DIR = Path.home() / ".qwen_100bagger_screener" / "cache"
+CACHE_DIR = CACHE_BASE_DIR
+CACHE_FILE = CACHE_BASE_DIR / "stock_cache.json"
+CACHE_EXPIRY_HOURS = 24
+RATE_LIMIT_DELAY = 1.0
+
+
+class StockDataFetcher:
+    """
+    Fetches stock data from Yahoo Finance with intelligent caching and rate limiting.
+
+    Features:
+        - 24-hour local caching reduces API calls
+        - Automatic rate limiting (1 second between requests)
+        - Batch processing with progress tracking
+        - Focus on 100-bagger criteria (growth, value, insider ownership)
+    """
+
+    def __init__(self):
+        """Initialize the fetcher and load existing cache from disk."""
+        self.cache: dict = {}
+        self._load_cache()
+
+    def _load_cache(self):
+        """Load existing cache from disk on initialization."""
+        try:
+            CACHE_BASE_DIR.mkdir(parents=True, exist_ok=True)
+        except (OSError, PermissionError) as e:
+            print(f"Warning: Could not create cache directory: {e}")
+
+        if CACHE_FILE.exists():
+            try:
+                with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                    self.cache = json.load(f)
+                print(f"Loaded cache with {len(self.cache)} stocks")
+            except (json.JSONDecodeError, IOError, PermissionError) as e:
+                print(f"Warning: Could not load cache: {e}")
+                self.cache = {}
+
+    def _save_cache(self):
+        """Save current cache to disk in JSON format."""
+        try:
+            CACHE_BASE_DIR.mkdir(parents=True, exist_ok=True)
+            with open(CACHE_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.cache, f, indent=2, default=str)
+        except (OSError, IOError, PermissionError, TypeError) as e:
+            print(f"Warning: Could not save cache: {e}")
+
+    def _is_cache_valid(self, ticker: str) -> bool:
+        """Check if cached data for a ticker is still valid."""
+        if ticker not in self.cache:
+            return False
+        cached_time = self.cache[ticker].get("timestamp", "")
+        if not cached_time:
+            return False
+        try:
+            cache_dt = datetime.fromisoformat(cached_time)
+            return datetime.now() - cache_dt < timedelta(hours=CACHE_EXPIRY_HOURS)
+        except:
+            return False
+
+    def _get_cached_data(self, ticker: str) -> Optional[dict]:
+        """Retrieve valid cached data for a ticker."""
+        if self._is_cache_valid(ticker):
+            return self.cache[ticker].get("data")
+        return None
+
+    def _cache_data(self, ticker: str, data: dict):
+        """Store stock data in cache with current timestamp."""
+        self.cache[ticker] = {
+            "timestamp": datetime.now().isoformat(),
+            "data": data
+        }
+        self._save_cache()
+
+    def fetch_stock_data(self, ticker: str) -> Optional[dict]:
+        """
+        Fetch comprehensive stock data for 100-bagger analysis.
+
+        Args:
+            ticker (str): Stock ticker symbol (e.g., 'AAPL', 'MSFT')
+
+        Returns:
+            Optional[dict]: Dictionary containing stock data with focus on:
+                - Growth metrics (revenue, earnings growth)
+                - Value metrics (P/E, PEG, P/B)
+                - Financial health (debt, margins, ROE)
+                - Insider ownership and buybacks
+        """
+        cached = self._get_cached_data(ticker)
+        if cached:
+            print(f"  [CACHE] {ticker}")
+            return cached
+
+        try:
+            time.sleep(RATE_LIMIT_DELAY)
+            stock = yf.Ticker(ticker)
+            info = stock.info
+
+            if not info or not info.get("symbol"):
+                print(f"  [SKIP] {ticker} - No data available")
+                return None
+
+            def safe_get_numeric(data, key, default=None):
+                """Safely extract numeric value."""
+                val = data.get(key)
+                if val is None:
+                    return default
+                try:
+                    return float(val) if val not in ('', 'N/A', 'NaN') else default
+                except (ValueError, TypeError):
+                    return default
+
+            # Get financials for deeper analysis
+            try:
+                income_stmt = stock.financials
+                balance_sheet = stock.balance_sheet
+                cash_flow = stock.cashflow
+            except:
+                income_stmt = None
+                balance_sheet = None
+                cash_flow = None
+
+            data = {
+                # Basic Info
+                "symbol": info.get("symbol", ticker),
+                "name": info.get("shortName") or info.get("longName") or "N/A",
+                "sector": info.get("sector") or "N/A",
+                "industry": info.get("industry") or "N/A",
+                "exchange": info.get("exchange") or "N/A",
+                "market_cap": safe_get_numeric(info, "marketCap"),
+                
+                # Price Data
+                "price": safe_get_numeric(info, "currentPrice") or safe_get_numeric(info, "regularMarketPrice"),
+                "52_week_high": safe_get_numeric(info, "fiftyTwoWeekHigh"),
+                "52_week_low": safe_get_numeric(info, "fiftyTwoWeekLow"),
+                "50_day_avg": safe_get_numeric(info, "fiftyDayAverage"),
+                "200_day_avg": safe_get_numeric(info, "twoHundredDayAverage"),
+                
+                # Valuation Metrics (Peter Lynch Focus)
+                "pe_ratio": safe_get_numeric(info, "trailingPE"),
+                "forward_pe": safe_get_numeric(info, "forwardPE"),
+                "peg_ratio": safe_get_numeric(info, "pegRatio"),
+                "pb_ratio": safe_get_numeric(info, "priceToBook"),
+                "ps_ratio": safe_get_numeric(info, "priceToSalesTrailing12Months"),
+                
+                # Growth Metrics (Critical for 100-baggers)
+                "revenue_growth": safe_get_numeric(info, "revenueGrowth"),
+                "earnings_growth": safe_get_numeric(info, "earningsGrowth"),
+                "revenue_per_share_growth": safe_get_numeric(info, "revenuePerShareGrowth"),
+                
+                # Profitability Metrics
+                "profit_margin": safe_get_numeric(info, "profitMargins"),
+                "gross_margin": safe_get_numeric(info, "grossMargins"),
+                "operating_margin": safe_get_numeric(info, "operatingMargins"),
+                "roe": safe_get_numeric(info, "returnOnEquity"),
+                "roa": safe_get_numeric(info, "returnOnAssets"),
+                "roic": safe_get_numeric(info, "returnOnInvestedCapital"),
+                
+                # Financial Health
+                "debt_to_equity": safe_get_numeric(info, "debtToEquity"),
+                "current_ratio": safe_get_numeric(info, "currentRatio"),
+                "quick_ratio": safe_get_numeric(info, "quickRatio"),
+                "total_debt": safe_get_numeric(info, "totalDebt"),
+                "total_cash": safe_get_numeric(info, "totalCash"),
+                "free_cash_flow": safe_get_numeric(info, "freeCashflow"),
+                "operating_cash_flow": safe_get_numeric(info, "operatingCashflow"),
+                
+                # Per Share Data
+                "eps": safe_get_numeric(info, "trailingEps"),
+                "book_value_per_share": safe_get_numeric(info, "bookValue"),
+                "revenue_per_share": safe_get_numeric(info, "revenuePerShare"),
+                
+                # Dividend & Buybacks
+                "dividend_yield": safe_get_numeric(info, "dividendYield"),
+                "payout_ratio": safe_get_numeric(info, "payoutRatio"),
+                
+                # Insider & Institutional Ownership (Lynch criteria)
+                "insider_ownership": safe_get_numeric(info, "insiderPercentHeld"),
+                "institutional_ownership": safe_get_numeric(info, "institutionPercentHeld"),
+                "shares_outstanding": safe_get_numeric(info, "sharesOutstanding"),
+                "shares_short": safe_get_numeric(info, "sharesShort"),
+                "short_ratio": safe_get_numeric(info, "shortRatio"),
+                
+                # Trading Data
+                "beta": safe_get_numeric(info, "beta"),
+                "volume": safe_get_numeric(info, "volume"),
+                "avg_volume": safe_get_numeric(info, "averageVolume"),
+                
+                # Analyst Data
+                "target_price": safe_get_numeric(info, "targetHighPrice"),
+                "recommendation": info.get("recommendationKey", "N/A"),
+            }
+
+            # Calculate additional metrics
+            # PEG Ratio calculation if not provided
+            if data["peg_ratio"] is None and data["pe_ratio"] and data["earnings_growth"]:
+                if data["earnings_growth"] > 0:
+                    data["peg_ratio"] = data["pe_ratio"] / (data["earnings_growth"] * 100)
+            
+            # Calculate price position in 52-week range
+            if data["price"] and data["52_week_high"] and data["52_week_low"]:
+                data["price_in_range"] = (data["price"] - data["52_week_low"]) / (data["52_week_high"] - data["52_week_low"])
+            
+            # Get historical data for momentum
+            try:
+                hist = stock.history(period="1y")
+                if hist is not None and len(hist) > 0:
+                    close_prices = hist["Close"]
+                    if len(close_prices) > 0:
+                        data["year_ago_price"] = float(close_prices.iloc[0])
+                    if len(close_prices) > 126:
+                        data["6_month_ago_price"] = float(close_prices.iloc[len(close_prices)//2])
+                    if len(close_prices) > 189:
+                        data["3_month_ago_price"] = float(close_prices.iloc[len(close_prices)*3//4])
+            except Exception as e:
+                print(f"  [WARN] {ticker} - Could not fetch historical data: {e}")
+
+            self._cache_data(ticker, data)
+            print(f"  [FETCH] {ticker} - {data.get('name', 'N/A')}")
+            return data
+
+        except Exception as e:
+            print(f"  [ERROR] {ticker} - {str(e)}")
+            return None
+
+    def fetch_multiple_stocks(self, tickers: list, batch_size: int = 50) -> list:
+        """Fetch data for multiple stocks with batching and progress tracking."""
+        results = []
+        total = len(tickers)
+
+        print(f"\nFetching data for {total} stocks (batch size: {batch_size})...")
+        print("=" * 60)
+
+        for i, ticker in enumerate(tickers, 1):
+            print(f"[{i}/{total}] ", end="")
+            data = self.fetch_stock_data(ticker)
+            if data:
+                results.append(data)
+
+        print("=" * 60)
+        print(f"Fetched {len(results)} of {total} stocks successfully")
+        return results
+
+    def clear_cache(self):
+        """Clear all cached data from memory and disk."""
+        self.cache = {}
+        if CACHE_FILE.exists():
+            CACHE_FILE.unlink()
+        print("Cache cleared")
+
+
+def get_small_cap_stocks() -> list:
+    """
+    Get a list of small-cap stocks with 100-bagger potential.
+    Focus on market cap $100M - $2B range.
+    """
+    # Small-cap stocks across various sectors with growth potential
+    return [
+        # Technology
+        "UPST", "SOFI", "AFRM", "PLTR", "RBLX", "U", "PATH", "AI", "BBAI", "BROS",
+        "DOCS", "GTLB", "NCNO", "PCTY", "TENB", "ZS", "CRWD", "NET", "DDOG",
+        
+        # Healthcare/Biotech
+        "MRNA", "REGN", "VRTX", "BIIB", "ALNY", "BMRN", "TECH", "EXAS", "ILMN",
+        "INCY", "NBIX", "UTHR", "RARE", "FOLD", "BLUE", "SRPT", "BPMC", "ARVN",
+        
+        # Consumer
+        "CHWY", "CHEF", "CVNA", "W", "OSTK", "PRTS", "GRPN", "QUOT", "FTCH", "REAL",
+        "APRN", "YELP", "TRIP", "ABNB", "DASH", "UBER", "LYFT", "BIRD", "GROV",
+        
+        # Industrial
+        "RKLB", "ASTS", "SPCE", "ASTR", "BLDE", "JOBY", "LILM", "ACHR", "EVTL",
+        
+        # Financial
+        "LC", "UPST", "AFRM", "SQ", "PYPL", "COIN", "HOOD", "SOFI", "AFRM", "MELI",
+        
+        # Energy/Clean Tech
+        "ENPH", "SEDG", "FSLR", "RUN", "NOVA", "PLUG", "BE", "BLDP", "FCEL", "CLNE",
+        
+        # Real Estate
+        "EXR", "CUBE", "REXR", "NSA", "LSI", "CPT", "MAA", "ESS", "UDR", "CPT",
+        
+        # Materials
+        "ALB", "SQM", "LAC", "LTHM", "PLL", "PILBF", "LITM", "SGML", "GLNCY",
+    ]
+
+
+def get_growth_stocks() -> list:
+    """
+    Get a list of growth stocks with strong revenue/earnings growth.
+    """
+    return [
+        # High Growth Tech
+        "NVDA", "AMD", "AVGO", "QCOM", "MU", "AMAT", "LRCX", "KLAC", "SNPS", "CDNS",
+        "ADBE", "CRM", "NOW", "INTU", "WDAY", "TEAM", "ZM", "DOCU", "CRWD", "ZS",
+        
+        # E-commerce/Digital
+        "AMZN", "SHOP", "MELI", "SE", "BABA", "JD", "PDD", "CPNG", "GRAB", "GOTO",
+        
+        # Cloud/SaaS
+        "SNOW", "MDB", "ESTC", "S", "CFLT", "GTLB", "IOT", "FROG", "APPN", "NCNO",
+        
+        # Digital Payments
+        "SQ", "PYPL", "AFRM", "UPST", "LC", "COIN", "HOOD", "SOFI",
+    ]
+
+
+def get_peter_lynch_style_stocks() -> list:
+    """
+    Get stocks that match Peter Lynch's investment style:
+    - Simple businesses
+    - Boring industries
+    - Strong balance sheets
+    - Consistent growth
+    """
+    return [
+        # Boring but profitable
+        "WM", "RSG", "WCN", "CWST",  # Waste management
+        "ROL", "SCI", "CSV", "MATW",  # Services
+        "FAST", "GWW", "MSM", "WSO",  # Industrial distribution
+        "POOL", "AZEK", "TREX", "FBIN",  # Building products
+        "CHD", "CLX", "EL", "EPC",  # Consumer staples
+        "TTEK", "STRL", "MTZ", "PRIM",  # Infrastructure
+        "EXPO", "APG", "ACM", "KBR",  # Engineering
+        "BR", "BCO", "TRU", "EQIX",  # Business services
+    ]
+
+
+def get_all_screening_stocks() -> list:
+    """Get comprehensive list of stocks to screen for 100-bagger potential."""
+    all_stocks = []
+    all_stocks.extend(get_small_cap_stocks())
+    all_stocks.extend(get_growth_stocks())
+    all_stocks.extend(get_peter_lynch_style_stocks())
+    return list(dict.fromkeys(all_stocks))  # Remove duplicates
+
+
+if __name__ == "__main__":
+    fetcher = StockDataFetcher()
+    tickers = ["AAPL", "MSFT", "GOOGL"]
+    results = fetcher.fetch_multiple_stocks(tickers)
+    print(f"\nResults: {len(results)} stocks")
+    for r in results:
+        print(f"  {r['symbol']}: ${r.get('price', 'N/A')} - PEG: {r.get('peg_ratio', 'N/A')}")
